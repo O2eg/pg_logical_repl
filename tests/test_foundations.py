@@ -114,6 +114,8 @@ def test_events_and_exclusion(tmp_path):
         s.event("step", value=i)
     assert [x["sequence"] for x in s.events(after=2)] == [3, 4, 5]
     assert [x["sequence"] for x in s.events(after=0, limit=2)] == [1, 2]
+    with pytest.raises(ConnectorError, match="cursor"):
+        s.events(after=sys.maxsize)
     second = Store(directory, "example", Redactor())
     with s.lock(), pytest.raises(OwnershipError):
         with second.lock():
@@ -124,11 +126,44 @@ def test_events_and_exclusion(tmp_path):
         s.event("next")
 
 
+def test_report_keeps_latest_events_and_supports_complete_pagination(tmp_path, capsys):
+    path = config(tmp_path)
+    store = Store(tmp_path / "state", "example", Redactor())
+
+    def report():
+        assert main(["--config", str(path), "--machine", "report"]) == 0
+        return json.loads(capsys.readouterr().out)["result"]
+
+    assert report()["events_truncated"] is False
+    with (store.directory / "events.jsonl").open("w") as log:
+        for i in range(1, 10001):
+            print(json.dumps(dict(sequence=i, event="daemon_tick")), file=log)
+    assert report()["events_truncated"] is False
+    store.event("blocked", reason="TEST")
+    result = report()
+    assert result["events_truncated"] is True
+    assert result["events"][0]["sequence"] == 2
+    assert result["events"][-1]["event"] == "blocked"
+    assert len(result["events"]) == 10000
+    assert store.events(after=10000, limit=1) == result["events"][-1:]
+
+
+def test_report_rejects_discontinuous_log(tmp_path):
+    store = Store(tmp_path / "state", "example", Redactor())
+    (store.directory / "events.jsonl").write_text('{"sequence":1}\n{"sequence":3}\n')
+    with pytest.raises(ConnectorError, match="corrupt"):
+        store.recent_events()
+
+
 @pytest.mark.parametrize(
     "statement",
     [
         "ALTER TABLE public.t ADD COLUMN x integer",
         "ALTER TABLE public.t ADD COLUMN x text",
+        "ALTER TABLE public.t ADD COLUMN x text NOT NULL DEFAULT 'UNIQUE'",
+        "ALTER TABLE public.t REPLICA IDENTITY FULL",
+        "ALTER TABLE public.t REPLICA IDENTITY USING INDEX pk",
+        "DROP SCHEMA extra",
         "ALTER TABLE public.t DROP COLUMN x",
         "ALTER TABLE public.t RENAME COLUMN a TO b",
     ],
@@ -142,6 +177,22 @@ def test_qualified_ddl(statement):
     [
         "ALTER TABLE public.t ADD COLUMN x integer; DELETE FROM public.t",
         "ALTER TABLE public.t ADD COLUMN x int DEFAULT dangerous()",
+        "ALTER TABLE public.t REPLICA IDENTITY NOTHING",
+        "ALTER TABLE public.t ADD COLUMN x int PRIMARY KEY",
+        "ALTER TABLE public.t ADD COLUMN x int UNIQUE",
+        "ALTER TABLE public.t ADD x int CONSTRAINT check_x CHECK (x >= 0)",
+        "ALTER TABLE public.t ADD x int REFERENCES public.parent",
+        "CREATE TABLE public.t(id int PRIMARY KEY) TABLESPACE pg_default",
+        "CREATE INDEX explicit_space ON public.t(id) TABLESPACE pg_default",
+        "CREATE TABLE public.t() INHERITS (public.parent)",
+        "ALTER TABLE public.t SET SCHEMA lc",
+        "ALTER SCHEMA lc RENAME TO private",
+        "DROP SCHEMA lc",
+        "COMMENT ON DATABASE postgres IS NULL",
+        "GRANT CONNECT ON DATABASE postgres TO reader",
+        "ALTER DATABASE postgres OWNER TO reader",
+        "ALTER ROLE reader RENAME TO writer",
+        "CREATE FUNCTION public.helper() RETURNS int AS 'int4abs' LANGUAGE internal",
         "ALTER TABLE public.t DROP COLUMN x CASCADE",
         "CREATE ROLE evil SUPERUSER",
         "ALTER TABLE t ADD COLUMN x integer",

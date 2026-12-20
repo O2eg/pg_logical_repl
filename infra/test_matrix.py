@@ -10,12 +10,17 @@ from pathlib import Path
 
 import asyncpg
 
+if __package__:
+    from .matrix_results import MAJORS
+else:
+    from matrix_results import MAJORS
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pg-stand", required=True, help="Path to installed pg-stand CLI")
-    parser.add_argument("--current-major", type=int, choices=[15, 16, 17, 18, 19], default=18)
-    parser.add_argument("--major", type=int, choices=[15, 16, 17, 18, 19], action="append", dest="majors")
+    parser.add_argument("--current-major", type=int, choices=MAJORS, default=18)
+    parser.add_argument("--major", type=int, choices=MAJORS, action="append", dest="majors")
     parser.add_argument("--pytest-filter", default="")
     parser.add_argument("--junit-prefix", default="test")
     parser.add_argument("--artifacts-dir", type=Path, default=Path(".runtime/test-matrix"))
@@ -128,7 +133,7 @@ def main():
 
     async def bound_test_wal(major):
         # Dedicated tiny fixture databases only. Avoid the default 1GB checkpoint
-        # budget on each of twelve persisted local nodes sharing this laptop disk.
+        # budget on all persisted local nodes sharing this laptop disk.
         creds = json.loads((root / ".pg_stand/credentials/database/passwords.json").read_text())["superuser"]
         for offset in (1, 2, 3):
             c = await asyncpg.connect(
@@ -151,7 +156,7 @@ def main():
                 await c.close()
 
     try:
-        for major in args.majors or [15, 16, 17, 18, 19]:
+        for major in dict.fromkeys(args.majors or MAJORS):
             if current != major:
                 stand(current, "stop")
                 current = major

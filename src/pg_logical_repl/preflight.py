@@ -7,10 +7,37 @@ from datetime import UTC, datetime
 
 from .capabilities import supports_pair
 from .catalog import inventory, public_inventory
+from .config import profile_checks
 from .db import Database
 from .errors import PreconditionError
 from .process import tool
 from .roles import matches
+
+
+def source_wal_levels(major):
+    # PG19 raises effective_wal_level when the first logical slot is created.
+    return ("logical", "replica") if major >= 19 else ("logical",)
+
+
+def incompatible_settings(source, target_major):
+    """Check the persisted settings copied by roles.copy_roles before installing the DDL guard."""
+    if target_major < 19:
+        return
+    database = "database " + source["identity"]["database"]
+    scopes = [("role " + r["rolname"], r["rolconfig"]) for r in source["roles"]]
+    for row in source["role_settings"]:
+        scope = database if row["role"] is None else f"role {row['role']} in {database}"
+        scopes.append((scope, row["setconfig"]))
+    for scope, settings in scopes:
+        for setting in settings or ():
+            name, _, value = setting.partition("=")
+            name = name.strip().lower()
+            # PostgreSQL also accepts unambiguous prefixes of boolean values.
+            if name == "escape_string_warning" or (
+                name == "standard_conforming_strings"
+                and value.strip().lower() in {"off", "of", "false", "fals", "fal", "fa", "f", "no", "n", "0"}
+            ):
+                yield scope, name
 
 
 async def check(config, redactor, *, prepared=False):
@@ -50,53 +77,8 @@ async def check(config, redactor, *, prepared=False):
                 "Object is not qualified for transfer and validation in the current profile",
             )
 
-    profile = {
-        ("publication", "mode"): "explicit_tables",
-        ("publication", "include_schemas"): [],
-        ("policies", "roles_scope"): "all",
-        ("policies", "roles_passwords"): "required",
-        ("policies", "existing_roles"): "fail_on_difference",
-        ("policies", "extensions"): "exact_version",
-        ("policies", "materialized_views"): "refresh_at_cutover",
-        ("policies", "unlogged_tables"): "copy_at_cutover",
-        ("policies", "tablespaces"): "preserve",
-        ("policies", "target_access"): "closed",
-        ("capacity", "mode"): "external_measurements",
-        ("ddl", "drop_cascade"): "reject",
-        ("ddl", "unknown"): "reject",
-    }
-    for (section, key), expected in profile.items():
-        add(
-            "QUALIFIED_POLICY:" + section + "." + key,
-            config.get(section, key, expected) == expected,
-            "Current qualified implementation requires " + section + "." + key + "=" + str(expected),
-        )
-    add("WAIVERS_QUALIFIED", not config.raw.get("waivers"), "Waiver application is not yet qualified")
-    add(
-        "REPLICATION_ROLE_CREATE",
-        not config.raw["source"].get("replication", {}).get("create", False),
-        "Use an existing replication account",
-    )
-    add(
-        "STREAMING_PROFILE",
-        config.get("subscription", "streaming", "auto") in ("auto", "on"),
-        "Only streaming=on is qualified; auto selects on",
-    )
-    add(
-        "BINARY_PROFILE",
-        config.get("subscription", "binary", "auto") in ("auto", False),
-        "Only text transfer is qualified; auto selects false",
-    )
-    add(
-        "FAILOVER_PROFILE",
-        config.get("subscription", "failover", "auto") in ("auto", False),
-        "Automatic failover is not qualified; auto selects false",
-    )
-    add(
-        "DISABLE_ON_ERROR_PROFILE",
-        not config.get("subscription", "disable_on_error", False),
-        "disable_on_error is not yet qualified",
-    )
+    for code, passed, message in profile_checks(config.raw):
+        add(code, passed, message)
 
     si, ti = source["identity"], target["identity"]
     add(
@@ -129,11 +111,19 @@ async def check(config, redactor, *, prepared=False):
         "Both endpoints must be writable primaries",
     )
     add("SOURCE_REPLICATION_PRIVILEGE", bool(repl), "Replication role or provider capability is required")
+    levels = source_wal_levels(si["major"])
     add(
         "SOURCE_WAL_LEVEL",
-        source["settings"].get("wal_level") == "logical",
-        "Source wal_level must be logical",
+        source["settings"].get("wal_level") in levels,
+        "Source wal_level must be " + " or ".join(levels),
     )
+    for scope, name in incompatible_settings(source, ti["major"]):
+        reason = "was removed" if name == "escape_string_warning" else "must be enabled"
+        add(
+            "INCOMPATIBLE_SETTING:" + name,
+            False,
+            f"{name} {reason} on PostgreSQL {ti['major']}. Review the setting for {scope} before prepare.",
+        )
     add(
         "TARGET_ADMIN_PRIVILEGE",
         target_role["rolsuper"],

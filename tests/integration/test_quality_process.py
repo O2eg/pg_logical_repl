@@ -43,6 +43,11 @@ CASES = [
     ("abort", dict(state="ABORTING", phase="after")),
     ("abort", dict(side="target", contains="DROP SUBSCRIPTION", phase="after")),
     ("cleanup", dict(side="source", contains="SELECT pg_drop_replication_slot", phase="after")),
+    (
+        "resync-table",
+        dict(side="source", contains="UPDATE lc.control", arg_contains="RESYNCING", phase="before"),
+    ),
+    ("start", dict(side="target", contains="UPDATE lc.control", arg_contains="STARTING", phase="before")),
 ]
 
 

@@ -7,10 +7,16 @@ from pathlib import Path
 
 import asyncpg
 
+if __package__:
+    from .matrix_results import MAJORS
+else:
+    from matrix_results import MAJORS
+
 
 async def main():
     major = int(sys.argv[1])
-    assert major in (15, 16, 17, 18, 19)
+    if major not in MAJORS:
+        raise SystemExit(f"Unsupported PostgreSQL major {major}")
     root = Path(__file__).resolve().parents[1]
     creds = json.loads((root / ".pg_stand/credentials/database/passwords.json").read_text())["superuser"]
     for cycle in range(2):

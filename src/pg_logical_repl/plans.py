@@ -141,6 +141,39 @@ async def create(service, kind, *, out=None, extra=None):
     return dict(plan=plan, plan_hash=h, path=str(path))
 
 
+async def interrupted(service, state, kind, plan_hash, sc, tc):
+    """A hash alone may be left by an older controller that failed preflight."""
+    if state.get("active_plan") != plan_hash:
+        return False
+    if kind == "ddl-queue-skip":
+        await service.owned(tc)
+        return await tc.fetchval(
+            "SELECT EXISTS(SELECT FROM lc.ddl_queue WHERE status='skipped' AND details->>'skip_plan'=$1)",
+            plan_hash,
+        )
+    if kind == "ddl-exec":
+        await service.owned(sc)
+        return await sc.fetchval(
+            """SELECT EXISTS(SELECT FROM lc.ddl_log WHERE operation_key=$1)
+            OR EXISTS(SELECT FROM lc.operations WHERE name IN ($2,$3))""",
+            plan_hash,
+            "ddl_concurrent:" + plan_hash,
+            "ddl_archive:" + plan_hash,
+        )
+    phases = {
+        "prepare": "PREPARING",
+        "start": "STARTING",
+        "abort": "ABORTING",
+        "pause": "PAUSING",
+        "resume": "RESUMING",
+        "resolve": "RESUMING",
+        "resync-table": "RESYNCING",
+        "cutover-finalize": "FINALIZING",
+        "cutover-commit": "COMMITTING",
+    }
+    return state["state"] == phases.get(kind)
+
+
 async def validate(service, kind, path, expected_hash, sc, tc):
     try:
         plan = json.loads(Path(path).read_text())
@@ -155,7 +188,7 @@ async def validate(service, kind, path, expected_hash, sc, tc):
     ):
         raise PreconditionError("PLAN_MISMATCH", "Plan kind, migration or configuration changed")
     state = service.store.read()
-    retry = state.get("active_plan") == expected_hash
+    retry = await interrupted(service, state, kind, expected_hash, sc, tc)
     if not retry and datetime.fromisoformat(plan["expires_at"]) < datetime.now(UTC):
         raise PreconditionError("PLAN_EXPIRED", "Generate a fresh plan")
     for side, c in [("source", sc), ("target", tc)]:

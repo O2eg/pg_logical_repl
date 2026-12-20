@@ -118,7 +118,7 @@ async def dispatch(args, service):
         kw = {"write_fence": args.write_fence} if args.cutover_action == "finalize" else {}
         return await getattr(service, "cutover_" + args.cutover_action)(args.plan, args.plan_hash, **kw)
     if args.command == "report":
-        return dict(status=await service.status(), events=service.store.events())
+        return dict(status=await service.status(), **service.store.recent_events())
     if args.command == "plan":
         extra = ddl.classify(Path(args.sql_file).read_text()) if args.sql_file else None
         if args.kind == "ddl-queue-skip":

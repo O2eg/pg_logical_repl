@@ -104,7 +104,9 @@ async def execute(service, path, plan_hash):
                 raise PreconditionError("RESYNC_HEALTH", ", ".join(observed["blockers"]))
             await ddl_queue.require_ready(service, tc)
             await integrity.require(service, sc, tc)
-            await service.state("RESYNCING", sc, tc, resync=dict(details, plan_hash=plan_hash))
+            await service.state(
+                "RESYNCING", sc, tc, active_plan=plan_hash, resync=dict(details, plan_hash=plan_hash)
+            )
         # The source guard freezes application DDL for the entire interrupted operation.
         added = await sc.fetchval("SELECT EXISTS(SELECT FROM lc.operations WHERE name=$1)", prefix + "added")
         if not added:

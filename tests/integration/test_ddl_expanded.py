@@ -230,7 +230,20 @@ async def test_queue_lost_reply_and_skip(migration, monkeypatch):
     plan = await service.plan(
         "ddl-queue-skip", extra=dict(job_id=job["id"], **ddl_queue.read_evidence(evidence))
     )
+
+    async def lost_reply(*args):
+        raise TimeoutError("skip committed before controller interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ddl_queue, "resume", lost_reply)
+        with pytest.raises(TimeoutError):
+            await ddl_queue.skip(
+                service, plan["path"], plan["plan_hash"], job["id"], reason, evidence_file=evidence
+            )
     await ddl_queue.skip(service, plan["path"], plan["plan_hash"], job["id"], reason, evidence_file=evidence)
+    assert not service.store.read().get("active_plan")
+    assert len(service.store.read()["interventions"]) == 1
+    assert sum(e["event"] == "ddl_queue_skipped" for e in service.store.events()) == 1
     monkeypatch.setattr(ddl_queue, "execute_job", original)
     await service.drain_ddl(sc, tc)
     assert (await ddl_queue.listing(service))[-1]["status"] == "skipped"
@@ -262,6 +275,37 @@ async def test_capture_rollback_and_guard_limits(migration):
             await sc.execute(sql)
     await service.barrier(sc, tc)
     assert await sc.fetchval("SELECT count(*) FROM lc.ddl_log") == before
+    await operate(service, "abort")
+
+
+async def test_static_alter_policy_matches_source_guard(migration):
+    service, sc, tc = await started(migration)
+    for action in [
+        "REPLICA IDENTITY NOTHING",
+        "ADD COLUMN a int UNIQUE",
+        "ADD COLUMN b int PRIMARY KEY",
+        "ADD c int CHECK (c > 0)",
+        "ADD COLUMN d int REFERENCES public.app(id)",
+    ]:
+        sql = "ALTER TABLE public.app " + action
+        with pytest.raises(PreconditionError):
+            ddl.classify(sql)
+        with pytest.raises(asyncpg.PostgresError) as error:
+            await sc.execute(sql)
+        assert error.value.sqlstate == "LC001"
+    for action in ["REPLICA IDENTITY FULL", "ADD COLUMN e text NOT NULL DEFAULT 'UNIQUE'"]:
+        sql = "ALTER TABLE public.app " + action
+        assert ddl.classify(sql)["classification"] == "in_stream"
+        await command(service, sc, tc, sql)
+    for sql in [
+        "CREATE INDEX app_extra ON public.app(n) TABLESPACE pg_default",
+        "ALTER TABLE public.app SET SCHEMA lc",
+    ]:
+        with pytest.raises(PreconditionError):
+            ddl.classify(sql)
+        with pytest.raises(asyncpg.PostgresError) as error:
+            await sc.execute(sql)
+        assert error.value.sqlstate == "LC001"
     await operate(service, "abort")
 
 

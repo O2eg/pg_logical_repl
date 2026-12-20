@@ -14,7 +14,7 @@ import pytest
 import pytest_asyncio
 import yaml
 
-from pg_logical_repl import ddl, schema, validation
+from pg_logical_repl import ddl, preflight, schema, validation
 from pg_logical_repl.config import load
 from pg_logical_repl.db import identity
 from pg_logical_repl.errors import OwnershipError, PreconditionError
@@ -46,8 +46,11 @@ async def migration(tmp_path):
             password=creds["password"],
             database="postgres",
         )
-        await c.execute("CREATE DATABASE " + qi(name))
-        await c.close()
+        try:
+            assert c.get_server_version().major == MAJOR
+            await c.execute("CREATE DATABASE " + qi(name))
+        finally:
+            await c.close()
         connections.append(
             await asyncpg.connect(
                 host="127.0.0.1", port=port, user=creds["username"], password=creds["password"], database=name
@@ -438,6 +441,47 @@ async def test_validation_quoted_key_with_nonstandard_string_setting(migration):
     assert result["passed"] and result["source"]["count"] == 2 and result["chunks_checked"] == 3
 
 
+async def test_legacy_database_settings_before_source_guard(migration, monkeypatch):
+    service, sc, tc = migration
+    database = await sc.fetchval("SELECT current_database()")
+    if MAJOR < 19:
+        await sc.execute(f"ALTER DATABASE {qi(database)} SET escape_string_warning TO on")
+        await sc.execute(f"ALTER DATABASE {qi(database)} SET standard_conforming_strings TO off")
+        report = await service.check()
+        assert report["passed"], report["blockers"]
+        await operate(service, "prepare")
+        await operate(service, "abort")
+        return
+
+    # A PG19 stand cannot store these legacy settings. Supply just the publisher's
+    # saved defaults from an older catalog while exercising the real prepare path.
+    original = preflight.inventory
+    source_id = (await identity(sc))["system_identifier"]
+
+    async def legacy_inventory(connection, **kwargs):
+        inv = await original(connection, **kwargs)
+        if inv["identity"]["system_identifier"] == source_id:
+            inv["role_settings"].append(
+                dict(role=None, setconfig=["escape_string_warning=on", "standard_conforming_strings=off"])
+            )
+        return inv
+
+    monkeypatch.setattr(preflight, "inventory", legacy_inventory)
+    report = await service.check()
+    assert {item["code"] for item in report["blockers"]} == {
+        "INCOMPATIBLE_SETTING:escape_string_warning",
+        "INCOMPATIBLE_SETTING:standard_conforming_strings",
+    }
+    with pytest.raises(PreconditionError) as error:
+        await operate(service, "prepare")
+    assert error.value.code == "PREFLIGHT_BLOCKED"
+    assert service.store.read()["state"] == "NEW"
+    assert not service.store.read().get("active_plan")
+    for connection in (sc, tc):
+        assert await connection.fetchval("SELECT to_regnamespace('lc')") is None
+    await sc.execute("CREATE TABLE still_writable(id int PRIMARY KEY)")
+
+
 @pytest.mark.parametrize("side", ["source", "target"])
 async def test_unsupported_objects_stop_before_mutation(migration, side):
     service, sc, tc = migration
@@ -575,11 +619,17 @@ async def test_bootstrap_dml_abort(migration):
         REVOKE ALL ON parent FROM PUBLIC;""")
     check = await service.check()
     assert check["passed"], check["blockers"]
+    if MAJOR >= 19:
+        settings = check["source"]["settings"]
+        assert settings["wal_level"] == await sc.fetchval("SHOW wal_level")
+        assert settings["effective_wal_level"] == await sc.fetchval("SHOW effective_wal_level")
     await operate(service, "prepare")
     with pytest.raises(asyncpg.PostgresError, match="frozen"):
         await sc.execute("ALTER TABLE parent ADD COLUMN rejected int")
     await operate(service, "start")
     await ready(service)
+    if MAJOR >= 19:
+        assert await sc.fetchval("SHOW effective_wal_level") == "logical"
     await sc.execute("UPDATE child SET value='updated' WHERE id<=25; DELETE FROM child WHERE id>90")
     await service.barrier(sc, tc)
     assert await sc.fetch("SELECT * FROM child ORDER BY id") == await tc.fetch(

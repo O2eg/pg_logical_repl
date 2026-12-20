@@ -56,7 +56,11 @@ runs through the sidecar's administrative connection with configured timeouts.
 
 Comments, strings containing `;`, dollar-quoted function bodies, and quoted
 identifiers are handled lexically. A delimiter inside a string is not treated as
-a second statement. `ddl exec` uses pglast. The source guard also checks the catalog.
+a second statement. `ddl check` and `ddl exec` use pglast. Both the CLI and the
+source guard reject `REPLICA IDENTITY NOTHING` and inline `PRIMARY KEY`, `UNIQUE`,
+`REFERENCES` and `CHECK` constraints in `ADD COLUMN`. Add the column first, then
+use a separate supported `ADD CONSTRAINT` statement. The source guard also
+checks the live catalog and configured size limits.
 
 Partition index creation follows the [PostgreSQL ON ONLY / CONCURRENTLY / ATTACH procedure](https://www.postgresql.org/docs/18/ddl-partitioning.html).
 

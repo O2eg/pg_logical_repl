@@ -183,8 +183,6 @@ def load(path: str | Path) -> Config:
         raise ConfigurationError("migration_id must match [a-z0-9_]{3,40}")
     if not isinstance(raw.get("state_dir"), str) or not raw["state_dir"]:
         raise ConfigurationError("state_dir is required")
-    if raw.get("mode", "migration") not in {"migration", "replica"}:
-        raise ConfigurationError("mode must be migration or replica")
     for section, allowed in SECTIONS.items():
         if section in raw:
             keys(raw[section], allowed, section)
@@ -221,11 +219,7 @@ def load(path: str | Path) -> Config:
                 raise ConfigurationError("Only one credential reference is allowed per endpoint")
     enums = {
         ("ddl", "mode"): {"frozen", "captured", "managed_only"},
-        ("publication", "mode"): {"explicit_tables", "all_tables"},
-        ("policies", "roles_scope"): {"all", "database_related"},
-        ("policies", "roles_passwords"): {"required", "waiver"},
         ("policies", "replica_identity"): {"fail", "full_if_needed"},
-        ("policies", "existing_roles"): {"fail_on_difference", "reconcile_existing"},
         ("validation", "cutover_level"): {"counts", "checksums", "full"},
     }
     for (section, key), allowed in enums.items():
@@ -256,31 +250,11 @@ def load(path: str | Path) -> Config:
     for key in ("chunk_rows", "max_parallel"):
         if key in raw.get("validation", {}) and raw["validation"][key] == 0:
             raise ConfigurationError("validation." + key + " must be positive")
-    for key, value in raw.get("subscription", {}).items():
-        allowed = {
-            "streaming": {"auto", "on", "off", "parallel"},
-            "binary": {"auto", True, False},
-            "failover": {"auto", True, False},
-            "disable_on_error": {True, False},
-        }[key]
-        if type(value) not in {str, bool} or value not in allowed:
-            raise ConfigurationError("Invalid subscription." + key)
     if "client_tools" in raw:
         directories = raw["client_tools"].get("bin_dirs", {})
         keys(directories, {str(major) for major in SAME_MAJOR_VERSIONS}, "client_tools.bin_dirs")
         if any(not isinstance(v, str) or not v for v in directories.values()):
             raise ConfigurationError("Client tool paths must be strings")
-    if any(not isinstance(v, str) or not v for v in raw.get("publication", {}).get("include_schemas", [])):
-        raise ConfigurationError("include_schemas must contain non-empty strings")
-    if not isinstance(raw.get("waivers", []), list):
-        raise ConfigurationError("waivers must be a list")
-    for w in raw.get("waivers", []):
-        keys(w, {"object", "decision", "reason", "approved_by", "expires_at"}, "waiver")
-        if not all(
-            isinstance(w.get(k), str) and w[k]
-            for k in ("object", "decision", "reason", "approved_by", "expires_at")
-        ):
-            raise ConfigurationError("Waivers require object/decision/reason/approved_by/expires_at")
     ddl = raw.get("ddl", {})
     if ddl.get("new_tables_without_pk", "reject") not in {"reject", "replica_identity_full"}:
         raise ConfigurationError("ddl.new_tables_without_pk must be reject or replica_identity_full")
@@ -295,8 +269,8 @@ def load(path: str | Path) -> Config:
     return Config(path, raw)
 
 
-# Accepted configuration must describe executable behavior, including offline validate.
-def validate_profile(raw):
+def profile_checks(raw):
+    """Shared by offline validation and the machine-readable preflight report."""
     fixed = {
         ("publication", "mode"): "explicit_tables",
         ("publication", "include_schemas"): [],
@@ -313,6 +287,38 @@ def validate_profile(raw):
         ("ddl", "unknown"): "reject",
         ("daemon", "max_parallel_index_builds"): 1,
     }
+    for (section, key), expected in fixed.items():
+        value = raw.get(section, {}).get(key, expected)
+        yield (
+            f"QUALIFIED_POLICY:{section}.{key}",
+            type(value) is type(expected) and value == expected,
+            f"Implemented profile requires {section}.{key}={expected!r}",
+        )
+    yield "MIGRATION_MODE", raw.get("mode", "migration") == "migration", "Only mode=migration is supported"
+    yield "WAIVERS_QUALIFIED", raw.get("waivers", []) == [], "Waivers are not implemented"
+    yield (
+        "REPLICATION_ROLE_CREATE",
+        not raw.get("source", {}).get("replication", {}).get("create", False),
+        "Use an existing replication account",
+    )
+    for key, allowed in {
+        "streaming": ("auto", "on"),
+        "binary": ("auto", False),
+        "failover": ("auto", False),
+        "disable_on_error": (False,),
+    }.items():
+        value = raw.get("subscription", {}).get(key, allowed[0])
+        yield (
+            key.upper() + "_PROFILE",
+            type(value) in (str, bool) and value in allowed,
+            f"Supported subscription.{key} values are {allowed!r}",
+        )
+
+
+def validate_profile(raw):
+    for _, passed, message in profile_checks(raw):
+        if not passed:
+            raise ConfigurationError(message)
     keep = raw.get("policies", {}).get("preserve_role_passwords", [])
     if any(
         not isinstance(name, str)
@@ -324,17 +330,12 @@ def validate_profile(raw):
         for name in keep
     ) or len(set(keep)) != len(keep):
         raise ConfigurationError("preserve_role_passwords requires distinct explicit non-system role names")
-    for (section, key), value in fixed.items():
-        if raw.get(section, {}).get(key, value) != value:
-            raise ConfigurationError(f"Implemented profile requires {section}.{key}={value!r}")
     for section, key in [("publication", "extension_tables"), ("ddl", "contact")]:
         if key in raw.get(section, {}):
             raise ConfigurationError(f"{section}.{key} is not implemented; omit it")
-    if raw.get("mode", "migration") != "migration":
-        raise ConfigurationError("mode=replica is not implemented")
-    if raw.get("waivers"):
-        raise ConfigurationError("Waivers are not implemented")
     for side in ("source", "target"):
+        if raw[side]["admin"].get("create"):
+            raise ConfigurationError("Automatic account creation is not implemented")
         if "hostaddr" in raw[side]["admin"]:
             raise ConfigurationError("admin.hostaddr is not supported by the asyncpg transport; use host")
         if bool(raw[side]["admin"].get("sslcert")) != bool(raw[side]["admin"].get("sslkey")):
@@ -345,18 +346,6 @@ def validate_profile(raw):
         raise ConfigurationError("source.replication requires sslrootcert_on_target, not sslrootcert")
     if any(k in raw["source"].get("replication", {}) for k in ("sslcert", "sslkey")):
         raise ConfigurationError("Replication client certificates on target are not implemented")
-    for side in ("source", "target"):
-        for endpoint in raw[side].values():
-            if endpoint.get("create"):
-                raise ConfigurationError("Automatic account creation is not implemented")
-    for key, allowed in {
-        "streaming": ("auto", "on"),
-        "binary": ("auto", False),
-        "failover": ("auto", False),
-        "disable_on_error": (False,),
-    }.items():
-        if key in raw.get("subscription", {}) and raw["subscription"][key] not in allowed:
-            raise ConfigurationError(f"subscription.{key} is outside the implemented profile")
     if raw.get("cutover", {}).get("analyze", "never") not in {"never", "all"}:
         raise ConfigurationError("cutover.analyze must be never or all")
     for section, key in [

@@ -164,7 +164,7 @@ async def finalize(service, path, plan_hash, write_fence):
         await service.barrier(sc, tc)
         await integrity.require(service, sc, tc)
         evidence = fence(service, write_fence)
-        await service.state("FINALIZING", sc, tc, write_fence=evidence)
+        await service.state("FINALIZING", sc, tc, active_plan=plan_hash, write_fence=evidence)
         async with locked_source(service, sc):
             async with service.source.connect() as marker:
                 barrier = await service.barrier(marker, tc, "cutover")
@@ -231,7 +231,7 @@ async def commit(service, path, plan_hash):
                     sc
                 ) != await large_objects(tc):
                     raise PreconditionError("CUTOVER_CHANGED", "Large objects changed after finalize")
-                await service.state("COMMITTING", tc=tc)
+                await service.state("COMMITTING", tc=tc, active_plan=plan_hash)
                 # Source lock transaction cannot contain DROP SUBSCRIPTION (which is on target).
                 await service.cleanup(sc, tc)
         else:

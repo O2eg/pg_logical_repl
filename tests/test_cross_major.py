@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from pg_logical_repl import preflight
 from pg_logical_repl.capabilities import describe, supports_pair
 from pg_logical_repl.catalog import schema_differences
 from pg_logical_repl.roles import target_memberships
@@ -16,6 +17,53 @@ def test_advertised_directions_match_preflight():
         for target in range(14, 21):
             assert supports_pair(source, target) == (15 <= source <= target <= 19)
             assert ((source, target) in pairs) == (15 <= source < target <= 19)
+
+
+@pytest.mark.parametrize("major", range(15, 20))
+def test_publisher_wal_levels(major):
+    levels = preflight.source_wal_levels(major)
+    assert "logical" in levels
+    assert ("replica" in levels) == (major == 19)
+    assert "minimal" not in levels and None not in levels
+
+
+def test_pg19_checks_all_persisted_setting_scopes_without_exporting_values():
+    source = dict(
+        identity=dict(database="orders"),
+        roles=[
+            dict(rolname="reader", rolconfig=["escape_string_warning=on", "app.token=private"]),
+            dict(rolname="owner", rolconfig=None),
+        ],
+        role_settings=[
+            dict(role=None, setconfig=["standard_conforming_strings=off"]),
+            dict(role="writer", setconfig=["escape_string_warning=off", "standard_conforming_strings=0"]),
+        ],
+    )
+    assert not list(preflight.incompatible_settings(source, 18))
+    assert set(preflight.incompatible_settings(source, 19)) == {
+        ("role reader", "escape_string_warning"),
+        ("database orders", "standard_conforming_strings"),
+        ("role writer in database orders", "escape_string_warning"),
+        ("role writer in database orders", "standard_conforming_strings"),
+    }
+
+
+@pytest.mark.parametrize(
+    "values,blocked",
+    [
+        (["off", "False", "F", "no", "0", "of"], True),
+        (["ON", "true", "t", "1", "yes", "ye"], False),
+    ],
+)
+def test_pg19_standard_strings_boolean_spellings(values, blocked):
+    source = dict(
+        identity=dict(database="orders"),
+        roles=[],
+        role_settings=[],
+    )
+    for value in values:
+        source["roles"] = [dict(rolname="reader", rolconfig=[f"standard_conforming_strings={value}"])]
+        assert bool(list(preflight.incompatible_settings(source, 19))) == blocked, value
 
 
 def inventory(major):

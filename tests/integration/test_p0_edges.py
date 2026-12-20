@@ -5,6 +5,7 @@ import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
+import asyncpg
 import pytest
 from test_ddl_expanded import command
 from test_lifecycle import migration as migration_fixture
@@ -258,11 +259,113 @@ async def test_password_membership_and_schema_acl_drift(migration, change, expec
 
 
 async def test_missing_service_relation_has_readable_blocked_status(migration):
+    migration[0].config.raw["ddl"]["mode"] = "captured"
     service, sc, tc = await started(migration)
     await tc.execute("ALTER TABLE lc.ddl_queue RENAME TO damaged_queue")
     result = await service.run_once()
     assert result["state"] == "BLOCKED" and result["blocked_reason"] == "DATABASE_SCHEMA_ERROR"
     assert result["subscription"]["subenabled"]
     assert (await service.status())["state"] == "BLOCKED"
+    for c in (sc, tc):
+        assert await c.fetchval("SELECT state FROM lc.control") == "BLOCKED"
+    with pytest.raises(asyncpg.PostgresError, match="frozen"):
+        await sc.execute("ALTER TABLE public.app ADD COLUMN unsafe int")
     await tc.execute("ALTER TABLE lc.damaged_queue RENAME TO ddl_queue")
     assert (await recover(service))["state"] == "REPLICATING"
+
+
+async def test_rejected_prepare_is_not_an_interrupted_operation(migration, monkeypatch):
+    service, sc, tc = migration
+    plan = await service.plan("prepare")
+    evidence = service.config.path.parent / "capacity.json"
+    original = evidence.read_text()
+    evidence.write_text("{}")
+    with pytest.raises(PreconditionError) as error:
+        await service.prepare(plan["path"], plan["plan_hash"])
+    assert error.value.code == "PREFLIGHT_BLOCKED"
+    assert not service.store.read().get("active_plan")
+    evidence.write_text(original)
+    # Also handle state written by versions which activated plans before preflight.
+    service.store.save(dict(service.store.read(), active_plan=plan["plan_hash"]))
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(days=2)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plans, "datetime", Later)
+        with pytest.raises(PreconditionError) as error:
+            await Service(service.config).prepare(plan["path"], plan["plan_hash"])
+        assert error.value.code == "PLAN_EXPIRED"
+    await sc.execute("CREATE TABLE app(id int PRIMARY KEY)")
+    with pytest.raises(PreconditionError) as error:
+        await Service(service.config).prepare(plan["path"], plan["plan_hash"])
+    assert error.value.code == "PLAN_DRIFT"
+    for c in (sc, tc):
+        assert not await c.fetchval("SELECT to_regnamespace('lc') IS NOT NULL")
+    assert (await operate(service, "prepare"))["state"] == "PREPARED"
+    assert not service.store.read().get("active_plan")
+    await operate(service, "abort")
+
+
+async def test_interrupted_control_update_is_reconciled_before_next_tick(migration):
+    migration[0].config.raw["ddl"]["mode"] = "captured"
+    service, sc, tc = await started(migration)
+
+    class LostConnection:
+        def __getattr__(self, name):
+            return getattr(tc, name)
+
+        async def execute(self, sql, *args):
+            if "UPDATE lc.control" in sql:
+                raise TimeoutError("interrupted state change")
+            return await tc.execute(sql, *args)
+
+    await service.block("VALIDATION_MISMATCH", sc, LostConnection())
+    assert service.store.read()["control_pending"] == ["target"]
+    assert await sc.fetchval("SELECT state FROM lc.control") == "BLOCKED"
+    assert await tc.fetchval("SELECT state FROM lc.control") == "REPLICATING"
+    restarted = Service(service.config)
+    assert (await restarted.run_once())["state"] == "BLOCKED"
+    assert await tc.fetchval("SELECT state FROM lc.control") == "BLOCKED"
+    assert not restarted.store.read().get("control_pending")
+    assert (await recover(restarted))["state"] == "REPLICATING"
+    await operate(restarted, "abort")
+
+
+async def test_block_freezes_source_without_adopting_foreign_target(migration):
+    migration[0].config.raw["ddl"]["mode"] = "captured"
+    service, sc, tc = await started(migration)
+    original = service.store.read()["ownership_token"]
+    await tc.execute("UPDATE lc.control SET ownership_token='different'")
+    status = await service.run_once()
+    assert status["state"] == "BLOCKED" and status["control_pending"] == ["target"]
+    assert await sc.fetchval("SELECT state FROM lc.control") == "BLOCKED"
+    assert await tc.fetchval("SELECT state FROM lc.control") == "REPLICATING"
+    await tc.execute("UPDATE lc.control SET ownership_token=$1", original)
+    assert not (await Service(service.config).run_once())["control_pending"]
+    assert await tc.fetchval("SELECT state FROM lc.control") == "BLOCKED"
+    await operate(service, "abort")
+
+
+async def test_block_can_be_reconciled_independently_on_each_endpoint(migration, monkeypatch):
+    service, sc, tc = await started(migration)
+    with monkeypatch.context() as patch:
+        patch.setattr(service.target, "connect", unavailable())
+        await service.block("VALIDATION_MISMATCH")
+        assert service.store.read()["control_pending"] == ["target"]
+        assert await sc.fetchval("SELECT state FROM lc.control") == "BLOCKED"
+    restarted = Service(service.config)
+    assert not (await restarted.run_once())["control_pending"]
+    assert await tc.fetchval("SELECT state FROM lc.control") == "BLOCKED"
+    await operate(restarted, "abort")
+
+
+async def test_unexpected_guard_state_blocks_instead_of_reopening_ddl(migration):
+    service, sc, tc = await started(migration)
+    await sc.execute("UPDATE lc.control SET state='BLOCKED'")
+    result = await service.run_once()
+    assert result["blocked_reason"] == "CONTROL_STATE_CHANGED"
+    assert await tc.fetchval("SELECT state FROM lc.control") == "BLOCKED"
+    await operate(service, "abort")

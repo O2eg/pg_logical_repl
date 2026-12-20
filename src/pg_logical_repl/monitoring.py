@@ -28,7 +28,7 @@ async def paused_tick(service, sc, tc):
     state["heartbeat"] = now()
     service.store.save(state)
     if observed["blockers"]:
-        await service.block("HEALTH_BLOCKED", details=", ".join(observed["blockers"]))
+        await service.block("HEALTH_BLOCKED", sc, tc, details=", ".join(observed["blockers"]))
 
 
 def due(timestamp, interval):

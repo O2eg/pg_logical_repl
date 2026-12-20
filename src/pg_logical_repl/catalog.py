@@ -84,18 +84,22 @@ async def inventory(c, *, include_passwords=False):
     triggers = await c.fetch("""SELECT t.tgrelid::int AS relid,t.tgname,t.tgenabled::text,
         pg_get_triggerdef(t.oid,true) AS definition,obj_description(t.oid,'pg_trigger') AS comment FROM pg_trigger t
         WHERE NOT t.tgisinternal ORDER BY t.tgrelid,t.tgname""")
-    for rel in relations:
-        for name, rows in [
-            ("columns", columns),
-            ("constraints", constraints),
-            ("indexes", indexes),
-            ("triggers", triggers),
-        ]:
-            rel[name] = [
-                {k: v for k, v in dict(row).items() if k != "relid"}
-                for row in rows
-                if row["relid"] == rel["oid"]
-            ]
+    # Attach each ordered catalog row once. Some queries include system objects.
+    by_oid = {rel["oid"]: rel for rel in relations}
+    for name, rows in (
+        ("columns", columns),
+        ("constraints", constraints),
+        ("indexes", indexes),
+        ("triggers", triggers),
+    ):
+        for rel in relations:
+            rel[name] = []
+        for row in rows:
+            rel = by_oid.get(row["relid"])
+            if rel is not None:
+                item = dict(row)
+                del item["relid"]
+                rel[name].append(item)
     extensions = [
         dict(r)
         for r in await c.fetch("""SELECT e.extname AS name,e.extversion AS version,
@@ -157,7 +161,7 @@ async def inventory(c, *, include_passwords=False):
     settings = {
         r["name"]: r["setting"]
         for r in await c.fetch(
-            "SELECT name,setting FROM pg_settings WHERE name IN ('wal_level','max_replication_slots','max_wal_senders','max_logical_replication_workers','max_worker_processes','max_sync_workers_per_subscription','max_active_replication_origins','fsync','synchronized_standby_slots','idle_replication_slot_timeout')"
+            "SELECT name,setting FROM pg_settings WHERE name IN ('wal_level','effective_wal_level','max_replication_slots','max_wal_senders','max_logical_replication_workers','max_worker_processes','max_sync_workers_per_subscription','max_active_replication_origins','fsync','synchronized_standby_slots','idle_replication_slot_timeout')"
         )
     }
     sessions = [

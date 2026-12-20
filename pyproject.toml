@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pg-logical-repl"
-version = "0.4.1"
+version = "0.4.2"
 description = "Plan-driven PostgreSQL native logical replication and schema orchestration"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -46,7 +46,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-m 'not soak and not replay'"
-pythonpath = ["tests"]
+pythonpath = ["tests", "infra"]
 markers = [
     "integration: requires owned PostgreSQL test stands",
     "quality: independent oracle, process/network faults and generated scenarios",

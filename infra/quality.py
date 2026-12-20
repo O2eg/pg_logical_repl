@@ -11,10 +11,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import venv
-import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
+
+if __package__:
+    from .matrix_results import MAJORS, passed, read_suite
+else:
+    from matrix_results import MAJORS, passed, read_suite
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,8 +28,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=("quick", "matrix", "soak", "replay"), default="quick")
     parser.add_argument("--pg-stand", required=True, help="Installed pg-stand CLI")
-    parser.add_argument("--major", type=int, choices=(15, 16, 17, 18, 19), action="append")
-    parser.add_argument("--current-major", type=int, choices=(15, 16, 17, 18, 19), default=18)
+    parser.add_argument("--major", type=int, choices=MAJORS, action="append")
+    parser.add_argument("--current-major", type=int, choices=MAJORS, default=18)
     parser.add_argument("--existing-containers", action="store_true")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--examples", type=int, default=6)
@@ -57,7 +62,7 @@ def run(args, parent):
     started = time.monotonic()
     directory = Path(tempfile.mkdtemp(prefix=datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-"), dir=parent))
     seed = args.seed if args.seed is not None else secrets.randbits(64)
-    majors = args.major or ([15, 16, 17, 18, 19] if args.profile == "matrix" else [18])
+    majors = list(dict.fromkeys(args.major or (MAJORS if args.profile == "matrix" else [18])))
     report = dict(
         profile=args.profile,
         started_at=datetime.now(UTC).isoformat(),
@@ -71,7 +76,10 @@ def run(args, parent):
         passed=False,
     )
     print(f"QUALITY_ARTIFACTS {directory}\nHYPOTHESIS_SEED {seed}", flush=True)
-    files = [ROOT / "pyproject.toml", ROOT / "README.md"]
+    project = ROOT / "pyproject.toml"
+    data_files = tomllib.loads(project.read_text())["tool"]["setuptools"]["data-files"]
+    wheel_inputs = [project, *(ROOT / name for group in data_files.values() for name in group)]
+    files = wheel_inputs.copy()
     for name in ("src", "tests", "infra"):
         files += [
             p
@@ -87,8 +95,10 @@ def run(args, parent):
     try:
         stage = directory / "build-source"
         stage.mkdir()
-        for name in ("pyproject.toml", "README.md"):
-            shutil.copy2(ROOT / name, stage / name)
+        for source in wheel_inputs:
+            dest = stage / source.relative_to(ROOT)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, dest)
         shutil.copytree(
             ROOT / "src/pg_logical_repl",
             stage / "src/pg_logical_repl",
@@ -207,19 +217,12 @@ def run(args, parent):
                 process.terminate()
                 process.wait(timeout=120)
                 raise
-        report["junit"] = {}
-        for path in directory.glob("test_pg*.xml"):
-            suite = ET.parse(path).getroot().find("testsuite")
-            report["junit"][path.name] = {
-                key: int(suite.get(key, "0")) for key in ("tests", "failures", "errors", "skipped")
-            }
+        expected = {f"test_pg{major}.xml" for major in majors}
+        report["junit"] = {path.name: read_suite(path) for path in directory.glob("test_pg*.xml")}
         report["passed"] = (
             report["returncode"] == 0
-            and len(report["junit"]) == len(set(majors))
-            and all(
-                s["tests"] > 0 and not (s["failures"] or s["errors"] or s["skipped"])
-                for s in report["junit"].values()
-            )
+            and set(report["junit"]) == expected
+            and all(passed(suite) for suite in report["junit"].values())
         )
         return 0 if report["passed"] else (report["returncode"] or 1)
     finally:

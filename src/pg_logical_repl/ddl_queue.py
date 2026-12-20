@@ -390,7 +390,9 @@ async def retry(service, job_id):
 async def resume(service, sc, tc):
     state = service.store.read()
     if state["state"] == "BLOCKED" and state.get("blocked_reason") == "DDL_QUEUE_FAILED":
-        await service.state(state.get("previous_state", "REPLICATING"), sc, tc, blocked_reason=None)
+        await service.state(
+            state.get("previous_state", "REPLICATING"), sc, tc, blocked_reason=None, blocked_details=None
+        )
 
 
 def read_evidence(path):
@@ -426,16 +428,22 @@ async def skip(service, path, plan_hash, job_id, reason, *, evidence_file):
         job = await tc.fetchrow("SELECT * FROM lc.ddl_queue WHERE id=$1", job_id)
         if evidence["reason"] != reason or plan["extra"].get("evidence_hash") != evidence["evidence_hash"]:
             raise PreconditionError("QUEUE_SKIP_EVIDENCE", "Evidence differs from the approved plan")
+        recorded = (
+            job
+            and job["status"] == "skipped"
+            and service.store.read().get("active_plan") == plan_hash
+            and json.loads(job["details"]).get("skip_plan") == plan_hash
+        )
         if (
             not job
-            or job["status"] != "failed"
+            or (job["status"] != "failed" and not recorded)
             or job["kind"] not in {"create_index", "drop_index", "validate_constraint"}
         ):
             raise PreconditionError(
                 "QUEUE_SKIP_STATE",
                 "Only a failed index/validation job may be skipped; refresh and constraint attachment are mandatory",
             )
-        if plan["extra"].get("job_hash") != job_fingerprint(job):
+        if not recorded and plan["extra"].get("job_hash") != job_fingerprint(job):
             raise PreconditionError("QUEUE_SKIP_DRIFT", "Queue job changed after planning")
         if await tc.fetchval(
             "SELECT EXISTS(SELECT FROM lc.ddl_queue WHERE ddl_log_id=$1 AND seq>$2 AND kind='attach_constraint')",
@@ -445,17 +453,20 @@ async def skip(service, path, plan_hash, job_id, reason, *, evidence_file):
             raise PreconditionError(
                 "QUEUE_SKIP_DEPENDENCY", "This index is required by a constraint attachment"
             )
-        await tc.execute(
-            "UPDATE lc.ddl_queue SET status='skipped',finished_at=clock_timestamp(),details=details||jsonb_build_object('skip_reason',$2::text,'skip_plan',$3::text) WHERE id=$1",
-            job_id,
-            reason,
-            plan_hash,
-        )
-        service.store.event("ddl_queue_skipped", job_id=job_id, reason=reason, plan_hash=plan_hash)
+        if not recorded:
+            service.store.save(dict(service.store.read(), active_plan=plan_hash))
+            await tc.execute(
+                "UPDATE lc.ddl_queue SET status='skipped',finished_at=clock_timestamp(),details=details||jsonb_build_object('skip_reason',$2::text,'skip_plan',$3::text) WHERE id=$1",
+                job_id,
+                reason,
+                plan_hash,
+            )
         await resume(service, sc, tc)
         state = service.store.read()
         state["active_plan"] = None
-        state.setdefault("interventions", []).append(dict(job_id=job_id, reason=reason, plan_hash=plan_hash))
-        state["interventions"][-1].update(evidence)
+        interventions = state.setdefault("interventions", [])
+        if not any(item["plan_hash"] == plan_hash for item in interventions):
+            interventions.append(dict(job_id=job_id, plan_hash=plan_hash, **evidence))
         service.store.save(state)
+        service.store.event("ddl_queue_skipped", job_id=job_id, reason=reason, plan_hash=plan_hash)
     return dict(id=job_id, status="skipped")

@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from importlib.resources import files
 
@@ -13,7 +13,7 @@ import asyncpg
 from . import ddl_queue, health, integrity, monitoring, plans, schema
 from .catalog import fingerprint, inventory
 from .coverage import manifest
-from .db import Database
+from .db import Database, identity
 from .errors import ConnectorError, OwnershipError, PreconditionError
 from .preflight import check
 from .roles import copy_roles
@@ -49,13 +49,13 @@ class Service:
     async def plan(self, kind, **kwargs):
         return await plans.create(self, kind, **kwargs)
 
-    async def owned(self, c, *, optional=False):
+    async def owned(self, c, *, optional=False, expected_state=None):
         if not await c.fetchval("SELECT to_regnamespace('lc') IS NOT NULL"):
             if optional:
                 return False
             raise OwnershipError("Owned lc schema is missing")
         try:
-            r = await c.fetchrow("SELECT migration_id,ownership_token,resource_version FROM lc.control")
+            r = await c.fetchrow("SELECT migration_id,ownership_token,resource_version,state FROM lc.control")
         except Exception:
             raise OwnershipError("Existing lc schema has no recognized control record") from None
         s = self.store.read()
@@ -66,6 +66,10 @@ class Service:
             or r["resource_version"] != 2
         ):
             raise OwnershipError("Database ownership does not match local state")
+        if expected_state and r["state"] != expected_state:
+            raise PreconditionError(
+                "CONTROL_STATE_CHANGED", "Database control state differs from local state"
+            )
         return True
 
     async def controller_lock(self, sc, tc):
@@ -95,9 +99,9 @@ class Service:
             async with self.source.connect() as sc, self.target.connect() as tc:
                 await self.controller_lock(sc, tc)
                 plan = await plans.validate(self, kind, path, plan_hash, sc, tc)
+                if kind != "abort":
+                    await self.reconcile_control(sc, tc)
                 s = self.store.initialize()
-                s["active_plan"] = plan_hash
-                self.store.save(s)
                 for c in (sc, tc):
                     await c.fetchval("SELECT set_config('lc.ownership_token',$1,false)", s["ownership_token"])
                 self.store.event("operation_started", kind=kind, plan_hash=plan_hash)
@@ -115,13 +119,64 @@ class Service:
                     )
 
     async def state(self, name, sc=None, tc=None, **extra):
+        """Persist the decision before publishing it. Replaying a pending update is safe."""
         s = self.store.read()
-        s.update(state=name, **extra)
+        sides = [side for side, c in (("source", sc), ("target", tc)) if c is not None]
+        if name == "BLOCKED":
+            sides = ["source", "target"]
+        if name == "REPLICATING":
+            # Opening the source DDL guard must be the last step.
+            sides.reverse()
+        s.update(state=name, control_pending=sides, **extra)
         self.store.save(s)
-        for c in (sc, tc):
-            if c and await self.owned(c, optional=True):
-                await c.execute("UPDATE lc.control SET state=$1,updated_at=clock_timestamp()", name)
+        await self.reconcile_control(sc, tc)
         self.store.event("state_changed", state=name)
+
+    async def _write_control(self, state, side, c):
+        expected = state.get(side + "_identity")
+        if expected and await identity(c) != expected:
+            raise OwnershipError(side + " identity changed")
+        if not await self.owned(c, optional=state["state"] == "ABORTING"):
+            return
+        result = await c.execute(
+            """UPDATE lc.control SET state=$1,updated_at=clock_timestamp()
+            WHERE migration_id=$2 AND ownership_token=$3 AND resource_version=2""",
+            state["state"],
+            self.config.migration_id,
+            state["ownership_token"],
+        )
+        if result != "UPDATE 1":
+            raise OwnershipError(side + " control record changed")
+
+    async def reconcile_control(self, sc, tc):
+        """Complete interrupted writes while holding the controller locks."""
+        state = self.store.read()
+        name = state["state"]
+        # Older controllers could leave these guards open without a pending marker.
+        legacy = ["source", "target"] if name in {"BLOCKED", "RESYNCING"} else []
+        pending = state.get("control_pending", legacy)
+        if not pending:
+            return
+        remaining = []
+        for side in pending:
+            c = sc if side == "source" else tc
+            try:
+                if c is None:
+                    # A blocked source must be able to freeze DDL while the target is down.
+                    db = self.source if side == "source" else self.target
+                    async with db.connect() as connection:
+                        await self.controller_lock(connection, None)
+                        await self._write_control(state, side, connection)
+                else:
+                    await self._write_control(state, side, c)
+            except (ConnectorError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
+                if name != "BLOCKED":
+                    raise
+                # Still freeze the other, verified endpoint if its peer is damaged.
+                remaining.append(side)
+        if remaining != state.get("control_pending"):
+            state["control_pending"] = remaining
+            self.store.save(state)
 
     async def install(self, c):
         if await self.owned(c, optional=True):
@@ -159,7 +214,7 @@ class Service:
                 for c in (sc, tc):
                     if await c.fetchval("SELECT to_regnamespace('lc') IS NOT NULL"):
                         raise OwnershipError("Pre-existing lc schema is not adoptable")
-                await self.state("PREPARING")
+                await self.state("PREPARING", active_plan=plan_hash)
             await self.install(tc)
             await self.install(sc)
             if not await sc.fetchval("SELECT EXISTS(SELECT FROM lc.operations WHERE name='guard')"):
@@ -287,10 +342,9 @@ class Service:
                 for r in si["relations"]
                 if not r["extension"]
             ]
-            s["active_plan"] = None
             self.store.save(s)
             await integrity.establish(self, sc, tc)
-            await self.state("PREPARED", sc, tc)
+            await self.state("PREPARED", sc, tc, active_plan=None)
         return await self.status()
 
     async def start(self, path, plan_hash):
@@ -299,7 +353,7 @@ class Service:
             await self.owned(tc)
             if fingerprint(await inventory(sc)) != self.store.read()["source_schema"]:
                 raise PreconditionError("SCHEMA_DRIFT", "Source schema changed after prepare")
-            await self.state("STARTING", sc, tc)
+            await self.state("STARTING", sc, tc, active_plan=plan_hash)
             if not await sc.fetchval("SELECT EXISTS(SELECT FROM lc.operations WHERE name='publication')"):
                 if await sc.fetchval(
                     "SELECT EXISTS(SELECT FROM pg_publication WHERE pubname=$1)", self.config.publication
@@ -389,10 +443,9 @@ class Service:
                 json.dumps(dict(oid=existing["oid"], slot=self.config.subscription)),
             )
             s["subscription_oid"] = existing["oid"]
-            s["active_plan"] = None
             self.store.save(s)
             await tc.execute("ALTER SUBSCRIPTION " + qi(self.config.subscription) + " ENABLE")
-            await self.state("SYNCING", sc, tc)
+            await self.state("SYNCING", sc, tc, active_plan=None)
         return await self.status()
 
     async def status(self):
@@ -427,6 +480,7 @@ class Service:
                         raise
                     result["availability"][side] = False
         for key in (
+            "control_pending",
             "blocked_reason",
             "blocked_details",
             "integrity",
@@ -527,42 +581,41 @@ class Service:
             await asyncio.sleep(0.1)
         raise PreconditionError("CATCHUP_TIMEOUT", "Replication barrier did not arrive")
 
-    async def block(self, reason, *, details=None):
-        state = self.store.read()
-        previous = (
-            state.get("previous_state", "REPLICATING")
-            if state["state"] in {"BLOCKED", "RESUMING"}
-            else state["state"]
-        )
-        await self.state("BLOCKED", previous_state=previous, blocked_reason=reason, blocked_details=details)
-        self.store.event("blocked", reason=reason, details=details)
+    async def block(self, reason, sc=None, tc=None, *, details=None):
+        # Controller callers already hold the local and database locks.
+        with self.store.lock() if sc is None and tc is None else nullcontext():
+            state = self.store.read()
+            previous = (
+                state.get("previous_state", "REPLICATING")
+                if state["state"] in {"BLOCKED", "RESUMING"}
+                else state["state"]
+            )
+            await self.state(
+                "BLOCKED", sc, tc, previous_state=previous, blocked_reason=reason, blocked_details=details
+            )
+            self.store.event("blocked", reason=reason, details=details)
 
     async def run_once(self):
         with self.store.lock():
             s = self.store.read()
-            if s["state"] == "PAUSED":
-                async with self.source.connect() as sc, self.target.connect() as tc:
-                    await self.controller_lock(sc, tc)
-                    await self.owned(sc)
-                    await self.owned(tc)
-                    await monitoring.paused_tick(self, sc, tc)
-            if s["state"] not in {"SYNCING", "CATCHING_UP", "REPLICATING"}:
+            if s["state"] not in {"SYNCING", "CATCHING_UP", "REPLICATING", "PAUSED"}:
+                await self.reconcile_control(None, None)
                 monitoring.metrics(self)
                 return await self.status()
             async with self.source.connect() as sc, self.target.connect() as tc:
                 await self.controller_lock(sc, tc)
                 try:
-                    await self.owned(sc)
-                    await self.owned(tc)
-                except OwnershipError as exc:
-                    await self.block("OWNERSHIP_ERROR", details=str(exc))
-                    monitoring.metrics(self)
-                    return await self.status()
-                try:
                     if s.get("config_hash") != self.config.control_hash:
                         raise PreconditionError(
                             "CONFIGURATION_CHANGED", "Restore the migration configuration before resuming"
                         )
+                    await self.reconcile_control(sc, tc)
+                    await self.owned(sc, expected_state=s["state"])
+                    await self.owned(tc, expected_state=s["state"])
+                    if s["state"] == "PAUSED":
+                        await monitoring.paused_tick(self, sc, tc)
+                        monitoring.metrics(self)
+                        return await self.status()
                     observed = await health.observe(self, sc, tc)
                     current = self.store.read()
                     current["health"] = observed
@@ -610,6 +663,8 @@ class Service:
                     if self.store.read()["state"] == "REPLICATING" and not new_errors:
                         await monitoring.tick(self, sc, tc)
                     self.store.event("daemon_tick", tables_ready=bool(ready))
+                except OwnershipError as exc:
+                    await self.block(exc.code, sc, tc, details=str(exc))
                 except PreconditionError as exc:
                     if s["state"] == "REPLICATING" and exc.code in {
                         "CATCHUP_TIMEOUT",
@@ -617,15 +672,14 @@ class Service:
                     }:
                         self.store.event("background_deferred", code=exc.code)
                     else:
-                        await self.block(exc.code, details=str(exc))
-                        # Do not write to an endpoint whose identity has changed.
-                        if "IDENTITY_CHANGED" not in str(exc):
-                            await self.state("BLOCKED", sc, tc)
+                        await self.block(exc.code, sc, tc, details=str(exc))
                 except asyncpg.PostgresError as exc:
                     if not (exc.sqlstate or "").startswith("42"):
                         raise
                     await self.block(
                         "DATABASE_SCHEMA_ERROR",
+                        sc,
+                        tc,
                         details="Cannot inspect database resources; SQLSTATE " + exc.sqlstate,
                     )
                 monitoring.metrics(self)
@@ -728,7 +782,7 @@ class Service:
             "RESYNCING",
         }
         async with self.mutation("abort", path, plan_hash, states=allowed) as (sc, tc, plan):
-            await self.state("ABORTING")
+            await self.state("ABORTING", sc, tc, active_plan=plan_hash)
             await self.cleanup(sc, tc)
             await self.state("ABORTED", active_plan=None)
         return await self.status()

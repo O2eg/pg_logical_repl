@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from pglast import ast, parse_sql, parser
-from pglast.enums import AlterTableType, DropBehavior, ObjectType
+from pglast.enums import AlterTableType, ConstrType, DropBehavior, ObjectType
 
 from . import ddl_queue
 from .errors import PreconditionError
@@ -61,10 +61,30 @@ def classify(statement):
     }
     if type(node).__name__ not in allowed:
         raise PreconditionError("DDL_NOT_QUALIFIED", "This DDL class is not qualified for replay")
+    # Generic COMMENT, GRANT, RENAME and OWNER nodes can also name global objects.
+    for field in ("objtype", "objectType", "renameType"):
+        if getattr(node, field, None) in {
+            ObjectType.OBJECT_DATABASE,
+            ObjectType.OBJECT_ROLE,
+            ObjectType.OBJECT_TABLESPACE,
+            ObjectType.OBJECT_PUBLICATION,
+            ObjectType.OBJECT_SUBSCRIPTION,
+            ObjectType.OBJECT_EXTENSION,
+            ObjectType.OBJECT_EVENT_TRIGGER,
+            ObjectType.OBJECT_RULE,
+        }:
+            raise PreconditionError("DDL_SCOPE", "Only application objects are supported")
+    if isinstance(node, ast.AlterObjectSchemaStmt):
+        scope(node.newschema)
+    if isinstance(node, ast.RenameStmt) and node.renameType == ObjectType.OBJECT_SCHEMA:
+        scope(node.subname)
+        scope(node.newname)
     classification = "in_stream"
     relation = getattr(node, "relation", None)
     if isinstance(node, ast.CreateTableAsStmt):
         relation = node.into.rel
+    if isinstance(node, ast.CreateStmt) and node.inhRelations and not node.partbound:
+        raise PreconditionError("DDL_NOT_QUALIFIED", "Traditional table inheritance is not supported")
     if isinstance(node, ast.CreateSchemaStmt):
         scope(node.schemaname)
         if node.schemaElts:
@@ -73,7 +93,13 @@ def classify(statement):
         if len(node.funcname) != 2:
             raise PreconditionError("DDL_SCOPE", "Fully qualify the function name")
         scope(node.funcname[0].sval)
+        if any(
+            o.defname == "language" and o.arg.sval.lower() in {"c", "internal"} for o in node.options or ()
+        ):
+            raise PreconditionError("DDL_NOT_QUALIFIED", "Use a trusted function language")
     for part in walk(node):
+        if getattr(part, "tablespacename", None) or getattr(part, "tableSpace", None):
+            raise PreconditionError("DDL_NOT_QUALIFIED", "Explicit tablespaces are not supported")
         if isinstance(part, ast.RangeVar):
             # References in view bodies may use the recorded caller search_path.
             if part is relation or part.schemaname:
@@ -114,6 +140,20 @@ def classify(statement):
         }
         if cmd.subtype.name not in supported:
             raise PreconditionError("DDL_NOT_QUALIFIED", "ALTER action is outside the DDL matrix")
+        if cmd.subtype == AlterTableType.AT_ReplicaIdentity and cmd.def_.identity_type == "n":
+            raise PreconditionError("DDL_NOT_QUALIFIED", "REPLICA IDENTITY NOTHING prevents replay")
+        if cmd.subtype == AlterTableType.AT_AddColumn and any(
+            constraint.contype
+            in {
+                ConstrType.CONSTR_PRIMARY,
+                ConstrType.CONSTR_UNIQUE,
+                ConstrType.CONSTR_FOREIGN,
+                ConstrType.CONSTR_CHECK,
+                ConstrType.CONSTR_EXCLUSION,
+            }
+            for constraint in cmd.def_.constraints or ()
+        ):
+            raise PreconditionError("DDL_NOT_QUALIFIED", "Use a separate ADD CONSTRAINT command")
         if cmd.subtype in {AlterTableType.AT_AddColumn, AlterTableType.AT_AlterColumnType}:
             if any(isinstance(x, (ast.FuncCall, ast.SQLValueFunction)) for x in walk(cmd.def_)):
                 raise PreconditionError(
@@ -150,6 +190,8 @@ def classify(statement):
             raise PreconditionError("DDL_NOT_QUALIFIED", "Drop one application object with RESTRICT")
         obj = node.objects[0]
         names = obj.objname if isinstance(obj, ast.ObjectWithArgs) else obj
+        if isinstance(names, ast.String):
+            names = (names,)
         if len(names) < (1 if node.removeType == ObjectType.OBJECT_SCHEMA else 2):
             raise PreconditionError("DDL_SCOPE", "Fully qualify the object being dropped")
         scope(names[0].sval)
@@ -200,6 +242,8 @@ async def execute(service, path, plan_hash, sql_file):
                 else:
                     async with sc.transaction():
                         await sc.execute(statement)
+                        # A lost COMMIT reply is recoverable only with the matching journal row.
+                        service.store.save(dict(service.store.read(), active_plan=plan_hash))
             finally:
                 await sc.fetchval("SELECT set_config('lc.managed','',false)")
                 await sc.fetchval("SELECT set_config('lc.operation_key','',false)")
@@ -267,6 +311,7 @@ async def concurrent_source(service, sc, statement, plan_hash):
             definition=index["definition"] if index else None,
             complete=False,
         )
+        service.store.save(dict(service.store.read(), active_plan=plan_hash))
         await sc.execute(
             "INSERT INTO lc.operations(name,details) VALUES($1,$2::jsonb)", operation, json.dumps(intent)
         )

@@ -1,7 +1,7 @@
 # Packaging and release
 
 The distribution and executable are `pg-logical-repl`. The Python package is
-`pg_logical_repl`; Python 3.11+ is required. The current release is `0.4.1`.
+`pg_logical_repl`; Python 3.11+ is required. The current release is `0.4.2`.
 Supported scenarios and remaining limitations are documented in
 [README.md](../README.md).
 
@@ -50,6 +50,25 @@ PostgreSQL. Run the applicable tests from [TESTING.md](TESTING.md) on owned
 laboratory endpoints before claiming those behaviors for a release. Keep their
 results as release evidence; do not commit credentials or generated run directories.
 
+For a local release report, install the built wheel in a fresh
+`.runtime/wheel-smoke-release` virtual environment. Run the full same-major
+matrix on the owned stands and use its JUnit directory and prefix.
+
+```sh
+python infra/release_report.py --artifacts-dir .runtime/test-matrix \
+  --junit-prefix test --output .runtime/release-report.json
+```
+
+The installed wheel and source must advertise the same majors (PG15–19).
+Each major requires a passing JUnit file with at least one integration test
+and no skips. Run the full matrix for a release. The summary alone cannot
+establish that every scenario was selected. Additional `--regression-glob`
+patterns may overlap. The report counts each file once across the matrix and
+additional regressions. Use `--artifacts-dir` to select a specific
+`.runtime/quality-runs/<run>` directory. The legacy default is `docs`.
+Supply `--active-stand-major` and `--validation-benchmark` only when verified
+for this run. Omitted values are recorded as `null`.
+
 ## Trusted Publisher
 
 The PyPI publisher registration must match:
@@ -77,12 +96,12 @@ and [pending publisher documentation](https://docs.pypi.org/trusted-publishers/c
 2. Push the release commit and let its workflow pass. Branch pushes, pull requests
    and manual dispatch run tests/build checks without uploading to PyPI.
 3. After release approval, push the tag matching the version, for example
-   `v0.4.0`. A tag push runs the checks again and publishes the verified artifacts.
+   `v0.4.2`. A tag push runs the checks again and publishes the verified artifacts.
    A mismatched tag fails before publication; do not move a published release tag.
 4. Verify installation of the 0.4 release series from PyPI in a new environment:
 
    ```sh
-   python -m pip install 'pg-logical-repl>=0.4.0,<0.5'
+   python -m pip install 'pg-logical-repl>=0.4.2,<0.5'
    python -m pip check
    pg-logical-repl --version
    pg-logical-repl --machine --component-capabilities

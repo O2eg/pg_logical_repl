@@ -113,7 +113,7 @@ async def execute(service, kind, path, plan_hash):
                 safe_seconds=budget,
                 expires_at=(datetime.now(UTC) + timedelta(seconds=details["max_duration"])).isoformat(),
             )
-            await service.state("PAUSING", sc, tc, pause=pause)
+            await service.state("PAUSING", sc, tc, pause=pause, active_plan=plan_hash)
             await tc.execute("ALTER SUBSCRIPTION " + qi(service.config.subscription) + " DISABLE")
             await wait_stopped(service, tc)
             await service.state("PAUSED", sc, tc, active_plan=None)
@@ -126,7 +126,15 @@ async def execute(service, kind, path, plan_hash):
             )
             if previous not in {"SYNCING", "CATCHING_UP", "REPLICATING"}:
                 raise PreconditionError("RECOVERY_STATE", "Retry the interrupted lifecycle operation instead")
+            if (
+                kind == "resolve"
+                and details["action"] == "skip"
+                and not await sc.fetchval("SELECT $1::text::pg_lsn <= pg_current_wal_lsn()", details["lsn"])
+            ):
+                raise PreconditionError("RESOLVE_LSN", "Finish LSN is beyond source WAL")
+            await service.state("RESUMING", sc, tc, previous_state=previous, active_plan=plan_hash)
             if kind == "resolve":
+                state = service.store.read()
                 interventions = state.get("interventions", [])
                 if not any(i["plan_hash"] == plan_hash for i in interventions):
                     interventions.append(dict(plan_hash=plan_hash, recorded_at=now(), **details))
@@ -134,10 +142,6 @@ async def execute(service, kind, path, plan_hash):
                     service.store.save(state)
                     service.store.event("operator_intervention", **details)
                 if details["action"] == "skip":
-                    if not await sc.fetchval(
-                        "SELECT $1::text::pg_lsn <= pg_current_wal_lsn()", details["lsn"]
-                    ):
-                        raise PreconditionError("RESOLVE_LSN", "Finish LSN is beyond source WAL")
                     await tc.execute("ALTER SUBSCRIPTION " + qi(service.config.subscription) + " DISABLE")
                     await wait_stopped(service, tc)
                     reached = await tc.fetchval(
@@ -153,7 +157,6 @@ async def execute(service, kind, path, plan_hash):
                             + ql(details["lsn"])
                             + ")"
                         )
-            await service.state("RESUMING", sc, tc, previous_state=previous)
             try:
                 await tc.execute("ALTER SUBSCRIPTION " + qi(service.config.subscription) + " ENABLE")
                 await service.barrier(sc, tc)
@@ -171,7 +174,7 @@ async def execute(service, kind, path, plan_hash):
                 if observed["blockers"]:
                     raise PreconditionError("RECOVERY_HEALTH", ", ".join(observed["blockers"]))
             except BaseException:
-                await service.block("RECOVERY_INCOMPLETE")
+                await service.block("RECOVERY_INCOMPLETE", sc, tc)
                 raise
             await service.state(
                 previous,

@@ -5,7 +5,7 @@ checks, schema, and the migration lifecycle; PostgreSQL `tablesync`/`apply` work
 copy and apply rows. The runtime uses neither pgcopydb nor pgstream and has no
 custom WAL/DML engine.
 
-**The current version is `0.4.0`.**
+**The current version is `0.4.2`.**
 DDL coverage and testing are documented in
 [DDL_IMPLEMENTATION.md](docs/DDL_IMPLEMENTATION.md) and [TESTING.md](docs/TESTING.md).
 Unsupported settings are rejected; `--capabilities` lists implemented commands and
@@ -22,10 +22,10 @@ python3.11 -m venv .venv
 The pip distribution and CLI command are named `pg-logical-repl`; the Python
 package is `pg_logical_repl`. The CLI also runs as `python -m pg_logical_repl`.
 
-Install the 0.3 release series from PyPI:
+Install the 0.4 release series with PostgreSQL 19 support from PyPI.
 
 ```sh
-python -m pip install 'pg-logical-repl>=0.4.0,<0.5'
+python -m pip install 'pg-logical-repl>=0.4.2,<0.5'
 ```
 
 The wheel and source distribution include the public Markdown guides and the
@@ -62,12 +62,25 @@ the native text subscription. The preflight checks the direction, target client
 tools, locale, roles and extension versions before preparing either database.
 Inspect `pg-logical-repl --machine --capabilities` for the list of allowed pairs.
 
-For example, for PG16 → PG18 point `source` at PG16, `target` at an empty PG18
-database and `client_tools.bin_dirs["18"]` at the PG18 binaries on the CLI host.
+On PostgreSQL 15–18 the publisher requires `wal_level=logical`. PostgreSQL 19 also
+accepts `wal_level=replica` and [raises the effective WAL level](https://www.postgresql.org/docs/19/runtime-config-wal.html)
+when the first logical slot is created. The `check` report includes
+`source.settings.effective_wal_level` when available. `minimal` is unsupported.
+
+When the subscriber runs PostgreSQL 19, `check` and `prepare` reject saved
+`escape_string_warning` settings and any setting that disables
+`standard_conforming_strings`. PostgreSQL 19 [removed the first parameter and requires the second to be on](https://www.postgresql.org/docs/19/release-19.html).
+Review the reported database, role or role-in-database setting. After correcting
+it, rerun `check` and generate a fresh `prepare` plan. A preflight rejection leaves
+the migration in `NEW`. Retrying an outdated plan after a catalog change returns
+`PLAN_DRIFT` before the source DDL guard is installed.
+
+For example, for PG18 → PG19 point `source` at PG18, `target` at an empty PG19
+database and `client_tools.bin_dirs["19"]` at the PG19 binaries on the CLI host.
 Use the normal prepare/start workflow. Wait for `REPLICATING`, run `verify --level full`,
 fence application writes, then finalize and commit cutover before switching clients.
 Finalize synchronizes sequences and deferred objects. Compare application-specific
-extensions and queries separately. [PostgreSQL logical replication restrictions](https://www.postgresql.org/docs/18/logical-replication-restrictions.html)
+extensions and queries separately. [PostgreSQL logical replication restrictions](https://www.postgresql.org/docs/19/logical-replication-restrictions.html)
 
 `pg_dump`, `pg_restore`, and `psql` use the **subscriber's** major version.
 Configure their paths in `client_tools.bin_dirs`. Passwords are referenced
@@ -80,7 +93,7 @@ directory uses `0700`.
 The optional pg_play integration uses `--contract pg_play/component/v2` and
 `--component-capabilities`. Native `--machine` output retains its existing format.
 `inspect-config` describes endpoints and the state directory without resolving
-credentials. pg_play 0.6.0 can orchestrate reviewed operations, durable controller
+credentials. pg_play can orchestrate reviewed operations, durable controller
 sessions and migration experiments with workload, diagnostics and an independent
 oracle. See the [pg_play integration guide](https://github.com/O2eg/pg_play/blob/main/docs/pg_logical_repl-integration.md).
 
@@ -171,7 +184,16 @@ persistent cycle of apply/sync errors moves the migration to `BLOCKED`.
 `status.health.checked_at` records the daemon's latest check. A WAL retention
 warning does not delete the slot. Use `ddl queue retry/skip` for queue errors and
 planned `resume/resolve` operations to leave `BLOCKED` after fixing the cause.
-Inspection commands:
+
+`status.control_pending` lists servers awaiting a state update after an interruption.
+The controller checks server identity and ownership before retrying each write.
+On `BLOCKED` it tries to freeze DDL on the source even if the target is damaged.
+If `source` remains pending, treat the source DDL guard as unconfirmed. Restore
+connectivity or resolve ownership differences, then run `run --once` and inspect
+the state again. Resolving a pending write leaves the migration blocked until
+the underlying problem is addressed.
+
+Use the following commands to inspect the migration.
 
 ```sh
 pg-logical-repl --machine status
@@ -179,6 +201,11 @@ pg-logical-repl --machine verify
 pg-logical-repl --machine events --after 0 --limit 100
 pg-logical-repl --machine report
 ```
+
+`report` includes the most recent 10,000 events in chronological order.
+When `events_truncated` is true, use `events --after 0 --limit 100` to read the
+full history in pages. Pass the last returned `sequence` as the next `--after`
+value until the result is empty.
 
 `verify` compares catalogs and server aggregates: row count and the sum of 128-bit
 MD5 hashes of row text representations, using identical GUC settings on both
@@ -363,8 +390,9 @@ From `FINALIZING` or `CUTOVER_READY`, return to replication with
 `cutover abort --reason "reason"`; the operator removes the external fence.
 Only internal resources owned by the migration are removed. Application tables
 and transferred roles remain on the target. Data is not deleted automatically.
-After a failure, use the original plan to retry the interrupted step. An ownership
-error requires investigation, not recreation of resources by name.
+Use the original plan to retry an interrupted operation once its execution phase
+or DDL receipt has been recorded. Rejected preconditions do not waive expiration
+or catalog checks. Investigate ownership errors before proceeding.
 
 When the source is unavailable, create a separate emergency plan:
 

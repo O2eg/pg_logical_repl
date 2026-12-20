@@ -7,9 +7,12 @@ import json
 import logging
 import os
 import secrets
+import sys
 import tempfile
+from collections import deque
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 
 from .errors import ConnectorError, OwnershipError
@@ -121,30 +124,37 @@ class Store:
         logging.getLogger("pg_logical_repl").info(json.dumps(event, ensure_ascii=False, default=str))
         return event
 
-    def events(self, after=0, limit=10000):
+    def _event_rows(self):
         path = self.directory / "events.jsonl"
         if not path.exists():
-            return []
-        result = []
+            return
         try:
-            if after < 0 or limit < 1:
-                raise ValueError("Invalid cursor")
-            previous = 0
-            with path.open() as stream:
-                for line in stream:
+            with path.open("rb") as stream:
+                # Snapshot a complete prefix without holding up writers during a long scan.
+                fcntl.flock(stream, fcntl.LOCK_SH)
+                end = os.fstat(stream.fileno()).st_size
+                fcntl.flock(stream, fcntl.LOCK_UN)
+                for sequence, line in enumerate(stream, 1):
+                    if end <= 0:
+                        break
+                    end -= len(line)
                     row = json.loads(line)
-                    if row["sequence"] != previous + 1:
+                    if not line.endswith(b"\n") or row["sequence"] != sequence:
                         raise ValueError("Sequence discontinuity")
-                    previous = row["sequence"]
-                    if row["sequence"] > after:
-                        result.append(row)
-                        if len(result) >= limit:
-                            break
-        except (OSError, ValueError, KeyError):
+                    yield row
+        except (OSError, ValueError, KeyError, TypeError):
             raise ConnectorError(
                 "EVENT_LOG_CORRUPT", "Event log is incomplete or corrupt; reconcile before mutation"
             ) from None
-        return result
+
+    def events(self, after=0, limit=10000):
+        if after < 0 or limit < 1 or after + limit > sys.maxsize:
+            raise ConnectorError("EVENT_CURSOR", "Invalid event cursor or limit")
+        return list(islice(self._event_rows(), after, after + limit))
+
+    def recent_events(self, limit=10000):
+        recent = deque(self._event_rows(), maxlen=limit)
+        return dict(events=list(recent), events_truncated=bool(recent and recent[0]["sequence"] > 1))
 
     @contextmanager
     def lock(self):

@@ -41,6 +41,12 @@ preservation of BLOCKED for corruption confined to the target. These regressions
 prevent false schema errors during background validation; SQL errors are not
 hidden without a confirmed change to the DDL journal.
 
+`test_p0_edges.py` checks that rejected plans still expire and detect catalog
+changes, that an interrupted control update resumes on restart, and that a
+damaged queue or a foreign target cannot leave an accessible source accepting
+DDL. `test_ddl_expanded.py` runs the same ALTER statements through the static
+classifier and the source guard and covers a lost reply after a queue skip.
+
 Process interruption points are instrumented only in the test child process;
 the main library contains no fault hooks. PostgreSQL, SQL, transactions, locks,
 COPY, and network connections are real. The original plan is retried, and final
@@ -63,7 +69,7 @@ Quick run of the new checks on PG18:
 .venv/bin/python infra/quality.py --profile quick --pg-stand /path/to/pg-stand --seed 12345
 ```
 
-Full regression suite and new checks on PG15, PG16, PG17, and PG18:
+Run the same-major regression matrix on PG15, PG16, PG17, PG18 and PG19.
 
 ```sh
 .venv/bin/python infra/quality.py --profile matrix --pg-stand /path/to/pg-stand --seed 12345
@@ -79,7 +85,9 @@ dependencies into a new venv, verifies the import path, and runs pytest with tha
 Python interpreter. The child CLI runs from `/tmp` without PYTHONPATH. This tests
 the installed package, including SQL resources. `report.json` records the seed,
 versions, command, and SHA-256 hashes of the wheel and source manifest; `tests.log`
-and JUnit contain the results.
+and JUnit contain the results. The runners use the supported versions from
+`capabilities.py`. Each requested major must have its own passing JUnit file
+with integration coverage. The fixture checks the major on both servers.
 
 All new artifacts are stored in a private directory,
 `.runtime/quality-runs/<run>/`, already excluded through `.gitignore`. Reports from
@@ -134,12 +142,26 @@ replay path itself; it is not a recording of an incident in a user's environment
 ## Scope of the evidence
 
 Passing tests confirms the exercised scenarios on the specified versions and
-sizes. Cross-major acceptance uses distinct primaries, frozen DDL, a primary key,
-an identity sequence and an explicit read-only grant. For each forward pair
-from PG15–18, compare initial rows, commit INSERT/UPDATE/DELETE on the source,
+sizes. The matrix runs the publisher and subscriber on the same major.
+Test the ten upgrade pairs separately. Choose any publisher from PG15 through PG18
+and each newer subscriber up to PG19. Use distinct primaries, frozen DDL, a primary
+key, an identity sequence and an explicit read-only grant. For each pair,
+compare initial rows, commit INSERT/UPDATE/DELETE on the source,
 wait for the rows on the subscriber, verify, fence the sole writer, finalize and
 commit cutover, then insert on the subscriber and check the next identity value.
 Exercise downgrades separately as negative preflight cases.
+
+For a PG19 publisher, repeat bootstrap and cutover with `wal_level=replica`
+and no pre-existing logical slot. Check that `effective_wal_level` changes to
+`logical` while the slot exists. PG15–18 still require `wal_level=logical`.
+All supported publishers must reject `minimal` during preflight.
+
+For upgrades to PG19, test saved `escape_string_warning` settings (on and off)
+and `standard_conforming_strings=off` at database, role and role-in-database
+scope. Both `check` and `prepare` must block before creating either `lc`
+schema or freezing source DDL. Verify that `standard_conforming_strings=on`
+passes and that older subscribers still accept their supported settings.
+
 Sequence shrinking does not replace testing every DDL, object, and type category.
 Local TCP faults do not cover DNS, TLS, primary changes, or a physical node reboot;
 a separate earlier test restarts the logical container. Multi-terabyte datasets,
