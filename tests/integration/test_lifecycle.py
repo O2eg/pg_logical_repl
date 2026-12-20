@@ -586,9 +586,9 @@ async def test_health_detects_repeating_real_apply_errors(migration):
             await asyncio.sleep(0.1)
         raise AssertionError("Expected native apply error was not observed")
 
-    count = await wait_errors(0)
+    await wait_errors(0)
     result = await service.run_once()
-    assert result["state"] == "REPLICATING"  # A single new error alone is not persistent.
+    assert result["state"] == "REPLICATING"  # One observation alone is not persistent.
     state = service.store.read()
     # Advance the observation window in durable test state; the errors themselves
     # come from the actual PostgreSQL worker, not mocks or catalog edits.
@@ -596,7 +596,8 @@ async def test_health_detects_repeating_real_apply_errors(migration):
         datetime.now(UTC) - timedelta(seconds=600)
     ).isoformat()
     service.store.save(state)
-    await wait_errors(count)
+    # The worker may have retried between the first poll and the controller's observation.
+    await wait_errors(state["health"]["errors"]["apply_error_count"])
     result = await service.run_once()
     assert result["state"] == "BLOCKED"
     assert "PERSISTENT_APPLY_ERROR_COUNT" in result["health"]["blockers"]
