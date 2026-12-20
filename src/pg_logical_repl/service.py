@@ -451,7 +451,7 @@ class Service:
     async def status(self):
         state = self.store.read()
         try:
-            result = await self._live_status()
+            result = await self._live_status(state)
         except (ConnectorError, asyncpg.PostgresError) as exc:
             if isinstance(exc, ConnectorError) and exc.code != "DATABASE_UNAVAILABLE":
                 raise
@@ -496,8 +496,7 @@ class Service:
                 result[key] = state[key]
         return result
 
-    async def _live_status(self):
-        s = self.store.read()
+    async def _live_status(self, s):
         result = dict(
             schema_version="pg_logical_connector/status-v2",
             state=s["state"],

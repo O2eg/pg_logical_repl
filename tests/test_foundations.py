@@ -1,8 +1,10 @@
 import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 import yaml
+from support.cli import CLI
 
 from pg_logical_repl.cli import main
 from pg_logical_repl.config import canonical, load
@@ -11,6 +13,7 @@ from pg_logical_repl.errors import ConfigurationError, ConnectorError, Ownership
 from pg_logical_repl.process import execute
 from pg_logical_repl.roles import matches
 from pg_logical_repl.security import Redactor, private_file
+from pg_logical_repl.service import Service
 from pg_logical_repl.state import Store, write_private
 
 
@@ -29,6 +32,29 @@ def config(tmp_path, **changes):
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(value))
     return path
+
+
+async def test_status_uses_one_snapshot_for_state_and_pending_servers(tmp_path, monkeypatch):
+    service = Service(load(config(tmp_path)))
+    snapshots = iter([{"state": "NEW"}, {"state": "ABORTED", "control_pending": []}])
+    monkeypatch.setattr(service.store, "read", lambda: next(snapshots))
+    first = await service.status()
+    assert first["state"] == "NEW" and "control_pending" not in first
+    second = await service.status()
+    assert second["state"] == "ABORTED" and second["control_pending"] == []
+
+
+async def test_cli_waits_for_control_updates_before_starting_ddl(tmp_path, monkeypatch):
+    service = Service(load(config(tmp_path)))
+    snapshots = iter(
+        [
+            {"state": "REPLICATING", "control_pending": ["target", "source"]},
+            {"state": "REPLICATING", "control_pending": []},
+        ]
+    )
+    monkeypatch.setattr(service.store, "read", lambda: next(snapshots))
+    ready = await CLI(service).wait_state(SimpleNamespace(returncode=None), "REPLICATING")
+    assert ready["control_pending"] == []
 
 
 def test_existing_cluster_passwords_are_explicit_and_keep_other_checks(tmp_path):

@@ -83,7 +83,7 @@ class CLI:
             if process.returncode is not None:
                 raise AssertionError("Daemon exited before expected state: " + str(process.returncode))
             state = self.service.store.read()
-            if state["state"] == expected:
+            if state["state"] == expected and not state.get("control_pending"):
                 return state
             if state["state"] == "BLOCKED":
                 raise AssertionError("Daemon blocked: " + str(state.get("blocked_details")))

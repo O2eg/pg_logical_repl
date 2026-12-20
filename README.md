@@ -185,7 +185,10 @@ persistent cycle of apply/sync errors moves the migration to `BLOCKED`.
 warning does not delete the slot. Use `ddl queue retry/skip` for queue errors and
 planned `resume/resolve` operations to leave `BLOCKED` after fixing the cause.
 
-`status.control_pending` lists servers awaiting a state update after an interruption.
+`status.control_pending` lists servers awaiting a state update during a transition
+or after an interruption. Before issuing DDL in a mode that permits it, wait for
+`REPLICATING` with an empty `control_pending` list. The controller records the
+new state locally before updating the target and finally opening the source guard.
 The controller checks server identity and ownership before retrying each write.
 On `BLOCKED` it tries to freeze DDL on the source even if the target is damaged.
 If `source` remains pending, treat the source DDL guard as unconfirmed. Restore
